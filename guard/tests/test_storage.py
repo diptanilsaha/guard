@@ -431,6 +431,15 @@ class TestReclaim(IntegrationTestCase):
 		self.assertEqual(len(statements), len(purge.RECLAIM_TABLES))
 		self.assertIn("FORCE, ALGORITHM=INPLACE, LOCK=NONE", statements[0])
 
+	def test_each_table_can_be_rebuilt_online(self):
+		# A FULLTEXT index makes MariaDB refuse `LOCK=NONE`, so the weekly job would only log a warning.
+		fulltext = db.rows(
+			"""SELECT DISTINCT table_name FROM information_schema.statistics
+			WHERE table_schema = DATABASE() AND index_type = 'FULLTEXT' AND table_name IN %s""",
+			(purge.RECLAIM_TABLES,),
+		)
+		self.assertFalse(fulltext, "a table in RECLAIM_TABLES has a FULLTEXT index")
+
 	def test_a_table_with_little_free_space_is_left(self):
 		self.assertEqual(self.reclaim(40 * GB, 2 * GB), [])
 		self.assertEqual(self.reclaim(GB, GB // 2), [])

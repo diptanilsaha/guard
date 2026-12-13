@@ -38,7 +38,9 @@ DOCUMENT_KINDS = {"finding": "Review Finding", "context": "Custom Context"}
 GRAPH_TABLES = ("tabCode Chunk", "tabCode Entity", "tabCode Edge")
 # A DELETE leaves the file of an InnoDB table as large as before: only a rebuild gives the space
 # back to the operating system. These tables lose the most rows to purges and retention.
-RECLAIM_TABLES = ("tabWebhook Delivery", "tabCode Edge", "tabCode Entity", "tabCode Chunk")
+# Not Code Chunk: MariaDB rebuilds a table with a FULLTEXT index only with a lock (error 1846), and
+# that lock stops every index run for the length of the rebuild.
+RECLAIM_TABLES = ("tabWebhook Delivery", "tabCode Edge", "tabCode Entity")
 RECLAIM_MIN_FREE = 1024**3  # bytes free inside a table before a rebuild is worth it
 RECLAIM_MIN_SHARE = 0.25  # share of the table that is free inside it
 SWEEP_TIMEOUT = 4 * 3600
