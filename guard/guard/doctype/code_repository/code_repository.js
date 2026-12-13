@@ -13,6 +13,24 @@ frappe.ui.form.on("Code Repository", {
 			);
 		frm.add_custom_button(__("Index now"), () => index(0), __("Index"));
 		frm.add_custom_button(__("Full rebuild"), () => index(1), __("Index"));
+		if (frappe.user.has_role(["Guard Admin", "System Manager"])) {
+			frm.add_custom_button(
+				__("Delete index and mirror"),
+				() =>
+					frappe.confirm(
+						__(
+							"Delete the indexes and the git mirror of this repository to free disk space? Reviews and findings stay. The next pull request or push indexes it again."
+						),
+						() =>
+							optimistic(frm, { index_status: "Not Indexed" }, () =>
+								frappe.xcall("guard.api.ui.purge_index", {
+									repository: frm.doc.name,
+								})
+							)
+					),
+				__("Index")
+			);
+		}
 		frm.add_custom_button(__("Build knowledge base"), () =>
 			optimistic(frm, { kb_status: "Queued" }, () =>
 				frappe.xcall("guard.api.ui.build_knowledge_base", { repository: frm.doc.name })

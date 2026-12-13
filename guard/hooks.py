@@ -52,6 +52,7 @@ scheduler_events = {
 		"*/15 * * * *": [
 			"guard.learning.addressed.poll_reactions",
 			"guard.api.health.check_failure_rate",
+			"guard.api.health.check_storage",
 		],
 		"0 */6 * * *": ["guard.knowledge.builder.sync_stale"],
 	},
@@ -60,9 +61,16 @@ scheduler_events = {
 		"guard.learning.suggestions.update_rule_metrics",
 		"guard.learning.memories.retire_unhelpful",
 		"guard.review.checkpoint.remove_old",
+		"guard.indexing.purge.daily",
 	],
 	"daily_long": ["guard.git.maintenance.run"],
-	"weekly": ["guard.learning.suggestions.weekly_suggestions"],
+	# These queue long jobs with their own timeouts: the default timeout of a queue is too short.
+	"weekly": [
+		"guard.learning.suggestions.weekly_suggestions",
+		"guard.git.maintenance.run_weekly",
+		"guard.indexing.jobs.compact_vectors",
+		"guard.indexing.purge.weekly",
+	],
 }
 
 has_permission = {

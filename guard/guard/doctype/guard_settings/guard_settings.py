@@ -44,11 +44,13 @@ class GuardSettings(Document):
 		fast_ai_provider: DF.Link | None
 		fast_model: DF.Data | None
 		feature_tips: DF.Check
+		index_idle_days: DF.Int
 		learn_from_activity: DF.Check
 		max_concurrent_reviews: DF.Int
 		max_turns_apex: DF.Int
 		max_turns_base: DF.Int
 		max_turns_plus: DF.Int
+		min_free_disk_gb: DF.Int
 		monthly_credit_cap: DF.Int
 		offline_mode: DF.Check
 		outage_fallback_after: DF.Int

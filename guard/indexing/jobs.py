@@ -7,7 +7,11 @@ from guard.git.store import GitError
 from guard.indexing.indexer import RUNNING, IndexBusy, Indexer, IndexFailed, recent_failure
 from guard.indexing.vectors import VectorRow, VectorStore
 from guard.llm.embeddings import Embedder
-from guard.utils import db
+from guard.utils import db, disk
+from guard.utils.disk import DiskLow
+
+# Seconds for a rebuild of the vector table: 400,000 rows of 1,024 dimensions with an HNSW index.
+COMPACT_TIMEOUT = 6 * 3600
 
 
 def index_for(repository: str, branch: str | None = None, auto: bool = False) -> str:
@@ -52,6 +56,12 @@ def run_index(index: str, full: bool = False) -> None:
 	repository = db.value("Repository Index", index, "repository")
 	if not repository:
 		return  # `branches.drop_index` dropped the index after the job was queued.
+	if disk.low():
+		# Guard Health and `check_storage` tell the admins. The next push or catch-up queues it again.
+		frappe.logger("guard").warning(f"{repository}: did not index {index}, the disk is almost full")
+		if db.value("Code Repository", repository, "index_status") == "Queued":
+			frappe.db.set_value("Code Repository", repository, "index_status", "Failed")
+		return
 	if db.value("Code Repository", repository, "default_branch") == db.value(
 		"Repository Index", index, "branch"
 	):
@@ -62,6 +72,8 @@ def run_index(index: str, full: bool = False) -> None:
 	except IndexBusy:
 		# Another job is indexing the branch now. The next push indexes it again.
 		return
+	except DiskLow:
+		return  # The disk filled up since the check above.
 	except frappe.DoesNotExistError:
 		if frappe.db.exists("Repository Index", index):
 			raise
@@ -155,3 +167,21 @@ def reembed_all() -> None:
 		if gone := [ref for ref in refs if ref not in kept]:
 			store.delete_refs("chunk", gone)
 			db.commit()
+
+
+def compact_vectors() -> None:
+	"""Weekly: queue a rebuild of the vector table. See `VectorStore.compact`."""
+	frappe.enqueue(
+		"guard.indexing.jobs.run_compact_vectors",
+		queue="long",
+		timeout=COMPACT_TIMEOUT,
+		job_id="guard-compact-vectors",
+		deduplicate=True,
+	)
+
+
+def run_compact_vectors() -> None:
+	try:
+		VectorStore.compact()
+	except DiskLow as error:
+		frappe.logger("guard").warning(str(error))

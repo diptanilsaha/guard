@@ -28,6 +28,8 @@ All DocTypes are in the module "Guard". Field lists show the main fields only. S
 | `pull_request_daily_tokens` | Int | Input tokens that the reviews of one pull request can use in 24 hours before a push gets no automatic review. Default 10,000,000. 0 means no limit. |
 | `repository_daily_reviews` | Int | Reviews of pull requests of one repository that can start in 24 hours, for all triggers. Local, CLI and API reviews do not count. Default 0: no limit. |
 | `auto_enable_new_repositories` | Check | |
+| `min_free_disk_gb` | Int | Gigabytes of disk to keep free. Below it, Guard does not start indexes, and it notifies admins. Default 10. 0 turns the check off. |
+| `index_idle_days` | Int | Days without pull request activity, reviews and pushes after which Guard purges the indexes and the mirror of a repository. Default 0: keep them. |
 | `feature_tips` | Check | |
 | `learn_from_activity` | Check | Default on. |
 | `default_coding_agents` | Small Text | |
@@ -278,7 +280,7 @@ Every comment on a pull request, human or bot. Learning, thread replies and comm
 
 ### Webhook Delivery
 
-`code_provider`, `delivery_id` (unique), `event`, `action`, `repository_full_name`, `status` (Received, Processed, Ignored, Failed), `payload`, `error`, `attempt`. A daily job deletes rows older than 30 days. `attempt` counts how many times a lost job of the delivery was queued again ([02-architecture.md](02-architecture.md)).
+`code_provider`, `delivery_id` (unique), `event`, `action`, `repository_full_name`, `status` (Received, Processed, Ignored, Failed), `payload`, `error`, `attempt`. A daily job clears the payload of processed and ignored deliveries after 1 day, and deletes rows older than 30 days, in batches. `attempt` counts how many times a lost job of the delivery was queued again ([02-architecture.md](02-architecture.md)).
 
 ## Indexes
 

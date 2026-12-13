@@ -10,6 +10,11 @@ from guard.utils import db
 from guard.webhooks import github
 
 MAX_PAYLOAD = 2 * 1024 * 1024
+KEEP_DAYS = 30  # days a delivery row stays, for the log
+# Days the payload of a handled delivery stays. Only a delivery that is received or failed is read
+# again. Payloads were 7 GB of 30 days of rows on 12 Dec.
+KEEP_PAYLOAD_DAYS = 1
+DELETE_BATCH = 2000  # rows changed in one transaction
 
 
 # GitHub calls this without a session. The handler checks the webhook signature first.
@@ -76,5 +81,34 @@ def webhook_url(provider: str) -> str:
 
 
 def cleanup_deliveries() -> None:
-	"""Delete deliveries older than 30 days."""
-	db.execute("DELETE FROM `tabWebhook Delivery` WHERE creation < NOW() - INTERVAL 30 DAY")
+	"""Daily: clear the payloads of handled deliveries, and delete deliveries older than `KEEP_DAYS`.
+	In batches: one statement over a month of rows holds locks for minutes."""
+	_clear_payloads()
+	_in_batches(
+		"SELECT name FROM `tabWebhook Delivery` WHERE creation < NOW() - INTERVAL %s DAY LIMIT %s",
+		(KEEP_DAYS, DELETE_BATCH),
+		"DELETE FROM `tabWebhook Delivery` WHERE name IN %s",
+	)
+
+
+def _clear_payloads() -> None:
+	"""Walk forward by `creation`, so that each batch does not read again the rows that the batches
+	before it cleared. The first run clears a month of payloads."""
+	since = "2000-01-01"
+	while rows := db.rows(
+		"""SELECT name, creation FROM `tabWebhook Delivery`
+		WHERE creation >= %s AND creation < NOW() - INTERVAL %s DAY
+			AND status IN ('Processed', 'Ignored') AND payload IS NOT NULL
+		ORDER BY creation LIMIT %s""",
+		(since, KEEP_PAYLOAD_DAYS, DELETE_BATCH),
+	):
+		names = tuple(str(name) for name, _creation in rows)
+		db.execute("UPDATE `tabWebhook Delivery` SET payload = NULL WHERE name IN %s", (names,))
+		db.commit()
+		since = rows[-1][1]
+
+
+def _in_batches(select: str, values: tuple, change: str) -> None:
+	while names := tuple(str(name) for (name,) in db.rows(select, values)):
+		db.execute(change, (names,))
+		db.commit()

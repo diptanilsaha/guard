@@ -27,6 +27,8 @@ DEFAULT_OUTAGE_FALLBACK = 900
 # Input tokens of the automatic reviews of one pull request in 24 hours. Only a few pull requests pass
 # it: they had 10 to 50 million in a day, mostly in re-reviews that posted little.
 DEFAULT_PULL_REQUEST_TOKENS = 10_000_000
+# Gigabytes of disk that Guard keeps free. A full disk stops MariaDB and the webhooks too.
+DEFAULT_MIN_FREE_DISK_GB = 10
 # Threads of one worker. Each holds a database connection, and a hung one keeps its slot.
 MAX_REVIEWS_PER_WORKER = 16
 
@@ -255,6 +257,20 @@ def pull_request_daily_tokens() -> int:
 def repository_daily_reviews() -> int:
 	"""Reviews of pull requests of one repository that can start in 24 hours. 0 is no limit."""
 	return max(cint(_value("repository_daily_reviews")), 0)
+
+
+def min_free_disk_gb() -> int:
+	"""Gigabytes of disk to keep free. Below it, Guard does not start indexes and rebuilds. 0 is no check."""
+	if frappe.flags.in_test and not frappe.flags.guard_check_disk:
+		return 0  # A test machine with a small disk still runs the tests. `test_storage` turns it on.
+	value = _value("min_free_disk_gb")
+	return DEFAULT_MIN_FREE_DISK_GB if value in (None, "") else max(cint(value), 0)
+
+
+def index_idle_days() -> int:
+	"""Days without pull request activity and pushes after which Guard deletes the index and the
+	mirror of a repository. 0 keeps them."""
+	return max(cint(_value("index_idle_days")), 0)
 
 
 def trigger_handles() -> list[str]:

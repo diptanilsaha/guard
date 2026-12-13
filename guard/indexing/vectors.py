@@ -4,15 +4,24 @@ MariaDB 11.7+ stores vectors in a native `VECTOR` column with an HNSW index.
 Other databases store float32 blobs and rank with numpy.
 """
 
+import time
 from dataclasses import dataclass
 
 import frappe
 import numpy as np
 
-from guard.utils import db
+from guard.utils import cache, db, disk
 
 TABLE = "guard_vector"
 DEFAULT_DIMENSIONS = 1024
+# MariaDB keeps deleted nodes in the HNSW index. Each index run deletes and writes vectors, so the
+# index grows while the rows stay the same: on 12 Dec it was 20 GB for 5.5 GB of rows. A new index
+# is smaller than its rows. Rebuild when it is this many times their size.
+COMPACT_RATIO = 2.0
+COPY_BATCH = 5000  # rows copied in one transaction by `compact`
+COMPACT_LOCK_TTL = 6 * 3600
+RENAME_WAIT = 10  # seconds that the swap waits for the table lock in one attempt
+RENAME_ATTEMPTS = 6
 
 
 @dataclass
@@ -84,6 +93,39 @@ class VectorStore:
 		else:
 			db.execute(f"DELETE FROM `{TABLE}` WHERE `repository` = %s", (repository,))
 
+	@classmethod
+	def sizes(cls) -> tuple[int, int]:
+		"""Bytes of the rows and of the indexes of the table, as InnoDB estimates them."""
+		row = db.rows(
+			"""SELECT data_length, index_length FROM information_schema.tables
+			WHERE table_schema = DATABASE() AND table_name = %s""",
+			(TABLE,),
+		)
+		return (int(row[0][0] or 0), int(row[0][1] or 0)) if row else (0, 0)
+
+	@classmethod
+	def compact(cls, force: bool = False) -> bool:
+		"""Weekly: rebuild the table when its HNSW index is bloated. Return True when it rebuilt.
+
+		Copy the rows into a new table, swap the two in one rename, then copy the rows that writes
+		added to the old table during the copy. A vector that was deleted during the copy comes back:
+		`purge.sweep_orphans` deletes it when its chunk or document is gone. A vector that was
+		changed during the copy keeps its old value: do not run it with `reembed_all`. The old file
+		goes back to the operating system, which a DELETE never does.
+		"""
+		if not cls.native():
+			return False
+		data, index = cls.sizes()
+		if not force and (not data or index < COMPACT_RATIO * data):
+			return False
+		# The new table holds the rows and a new index, which is smaller than the rows.
+		disk.ensure_space("The rebuild of the vector table", needed=2 * data)
+		with cache.exclusive("guard:vector-compact", COMPACT_LOCK_TTL) as acquired:
+			if not acquired:
+				return False
+			_rebuild()
+		return True
+
 	def nearest(
 		self,
 		kind: str,
@@ -140,6 +182,64 @@ def _normalize_rows(matrix: np.ndarray) -> np.ndarray:
 	norms = np.linalg.norm(matrix, axis=1, keepdims=True)
 	norms[norms == 0] = 1
 	return matrix / norms
+
+
+def _rebuild() -> None:
+	new, old = f"{TABLE}_new", f"{TABLE}_old"
+	# Constant table names. Values are parameters.
+	_merge_old(old)
+	frappe.db.sql_ddl(f"DROP TABLE IF EXISTS `{new}`")
+	frappe.db.sql_ddl(f"CREATE TABLE `{new}` LIKE `{TABLE}`")
+	last = ""
+	while True:
+		names = [
+			str(name)
+			for (name,) in db.rows(
+				f"SELECT name FROM `{TABLE}` WHERE name > %s ORDER BY name LIMIT {COPY_BATCH}",  # nosemgrep: frappe-sql-format-injection
+				(last,),
+			)
+		]
+		if not names:
+			break
+		db.execute(
+			f"INSERT IGNORE INTO `{new}` SELECT * FROM `{TABLE}` WHERE name IN %s",  # nosemgrep: frappe-sql-format-injection
+			(tuple(names),),
+		)
+		db.commit()
+		last = names[-1]
+	_rename(f"RENAME TABLE `{TABLE}` TO `{old}`, `{new}` TO `{TABLE}`")
+	_merge_old(old)
+
+
+def _merge_old(old: str) -> None:
+	"""Copy the rows that writes added to the old table during the copy, then drop it. A run that
+	died after the rename left the old table: its rows are not lost, the next run merges them."""
+	if not db.rows("SHOW TABLES LIKE %s", (old,)):
+		return
+	db.execute(
+		f"""INSERT IGNORE INTO `{TABLE}` SELECT o.* FROM `{old}` o
+		LEFT JOIN `{TABLE}` n ON n.name = o.name WHERE n.name IS NULL"""  # nosemgrep: frappe-sql-format-injection
+	)
+	db.commit()
+	frappe.db.sql_ddl(f"DROP TABLE `{old}`")
+
+
+def _rename(statement: str) -> None:
+	"""The rename waits for open transactions that read the table. While it waits, every new query of
+	the table waits behind it: reviews and index runs. So wait a short time, and try again later."""
+	previous = db.scalar("SELECT @@SESSION.lock_wait_timeout")
+	db.execute(f"SET SESSION lock_wait_timeout = {RENAME_WAIT}")
+	try:
+		for attempt in range(RENAME_ATTEMPTS):
+			try:
+				frappe.db.sql_ddl(statement)
+				return
+			except frappe.QueryTimeoutError:
+				if attempt == RENAME_ATTEMPTS - 1:
+					raise
+				time.sleep(RENAME_WAIT)
+	finally:
+		db.execute(f"SET SESSION lock_wait_timeout = {int(previous)}")
 
 
 def _column_type() -> str | None:

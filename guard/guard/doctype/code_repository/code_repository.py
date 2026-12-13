@@ -35,6 +35,12 @@ class CodeRepository(Document):
 		web_url: DF.Data | None
 	# end: auto-generated types
 
+	def on_trash(self):
+		# The indexes, the vectors and the mirror of a repository take gigabytes. Nothing else deletes them.
+		from guard.indexing.purge import enqueue_purge
+
+		enqueue_purge(str(self.name), forget=True)
+
 	def validate(self):
 		# A share with write gives write before the has_permission hook runs. Guests only read.
 		if is_guest() and not self.flags.ignore_permissions:

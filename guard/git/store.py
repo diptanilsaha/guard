@@ -14,9 +14,17 @@ from guard.utils.locks import file_lock
 from guard.utils.redact import redact
 
 TIMEOUT = 600
+# A full repack of the largest mirror (erpnext, 2 GB) on one thread takes longer than a fetch.
+PRUNE_TIMEOUT = 3600
+# Objects that no ref reaches stay this long, for a command that wrote them and has not set its ref yet.
+PRUNE_GRACE = "1.day.ago"
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 # A fetch starts git's automatic gc. On a big mirror that is a detached repack on every core.
 NO_GC = ("-c", "gc.auto=0", "-c", "maintenance.auto=false")
+# Without it, a fetch of `origin` with a refspec also writes `refs/remotes/origin/<branch>` for each
+# branch, from the refspec of `git remote add`. Nothing deletes those refs, so every branch that a review
+# fetched kept its objects in the mirror. Guard reads only the refs that its refspecs name.
+NO_REFMAP = "--refmap="
 
 
 class GitError(Exception):
@@ -71,7 +79,7 @@ class GitStore:
 		specs = refspecs or ("+refs/heads/*:refs/heads/*",)
 		with self._lock():
 			self.ensure()
-			self._git("fetch", "--quiet", "--prune", "--no-tags", "origin", *specs, auth=True)
+			self._git("fetch", "--quiet", "--prune", "--no-tags", NO_REFMAP, "origin", *specs, auth=True)
 
 	def fetch_branches(self, *branches: str) -> None:
 		"""Fetch only these branches, or every branch when none is given.
@@ -106,7 +114,13 @@ class GitStore:
 		with self._lock():
 			self.ensure()
 			self._git(
-				"fetch", "--quiet", "--no-tags", url or "origin", f"+refs/heads/{branch}:{ref}", auth=True
+				"fetch",
+				"--quiet",
+				"--no-tags",
+				NO_REFMAP,
+				url or "origin",
+				f"+refs/heads/{branch}:{ref}",
+				auth=True,
 			)
 		return self.rev_parse(ref)
 
@@ -116,7 +130,7 @@ class GitStore:
 			self.ensure()
 			if self.has_commit(sha):
 				return
-			self._git("fetch", "--quiet", "--no-tags", url or "origin", sha, auth=True)
+			self._git("fetch", "--quiet", "--no-tags", NO_REFMAP, url or "origin", sha, auth=True)
 
 	# --------------------------------------------------------------- reads
 
@@ -291,6 +305,26 @@ class GitStore:
 			self._git("repack", "-d", "-l", "--geometric=2", "--quiet", config=("pack.threads=1",))
 			self._git("pack-refs", "--all")
 
+	def prune(self) -> None:
+		"""Delete the objects that no ref reaches, such as those of closed pull requests, deleted
+		branches and force pushes. `maintain` keeps them: its repack never drops an object.
+
+		`gc --cruft` writes the reachable objects into one pack, and the recent unreachable ones into a
+		cruft pack. It deletes the older ones. One thread, so that it does not take the cores of reviews.
+		"""
+		with self._lock():
+			self._git("reflog", "expire", "--expire=now", "--all")
+		# Not under the lock: fetches of reviews would wait for an hour and fail. A fetch during gc is
+		# safe: its new objects are younger than the grace, and gc deletes only the packs it rewrote.
+		self._git(
+			"gc",
+			"--quiet",
+			"--cruft",
+			f"--prune={PRUNE_GRACE}",
+			config=("pack.threads=1",),
+			timeout=PRUNE_TIMEOUT,
+		)
+
 	def delete_refs(self, refs: list[str]) -> None:
 		if not refs:
 			return
@@ -315,6 +349,7 @@ class GitStore:
 		stdin: str | bytes | None = None,
 		config: tuple[str, ...] = (),
 		env: dict[str, str] | None = None,
+		timeout: int = TIMEOUT,
 	) -> str:
 		command = ["git", "-C", str(self.path), *NO_GC]
 		if auth and self.auth_header:
@@ -327,7 +362,7 @@ class GitStore:
 				command,
 				input=stdin.encode() if isinstance(stdin, str) else stdin,
 				capture_output=True,
-				timeout=TIMEOUT,
+				timeout=timeout,
 				env={**self._env(), **(env or {})},
 				check=False,
 			)

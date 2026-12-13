@@ -235,6 +235,17 @@ def index_now(repository: str, full: bool = False) -> str:
 
 
 @frappe.whitelist(methods=["POST"])
+def purge_index(repository: str) -> None:
+	"""Delete the indexes, the chunk vectors and the git mirror of a repository to free disk space.
+	Reviews and findings stay. The next pull request or push indexes the repository again."""
+	frappe.only_for(["Guard Admin", "System Manager"])
+	frappe.has_permission("Code Repository", "write", repository, throw=True)
+	from guard.indexing.purge import enqueue_purge
+
+	enqueue_purge(repository)
+
+
+@frappe.whitelist(methods=["POST"])
 def build_knowledge_base(repository: str) -> None:
 	frappe.has_permission("Code Repository", "write", repository, throw=True)
 	from guard.knowledge.builder import enqueue_build

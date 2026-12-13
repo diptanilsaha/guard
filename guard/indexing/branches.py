@@ -309,7 +309,7 @@ def drop_index(index: str) -> bool:
 				_restore(index, before)
 				return False
 			deleting = True
-			_delete_rows(index)
+			delete_rows(index)
 			frappe.delete_doc("Repository Index", index, ignore_permissions=True, force=True)
 			db.commit()
 		except Exception:
@@ -348,7 +348,7 @@ def _in_review(repository: str, branch: str) -> bool:
 	)
 
 
-def _delete_rows(index: str) -> None:
+def delete_rows(index: str) -> None:
 	"""Delete in batches, with a commit after each one."""
 	for table in GRAPH_TABLES:
 		while names := _names(table, index):

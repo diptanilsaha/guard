@@ -20,7 +20,7 @@ from guard.indexing.selection import FileSelector, is_minified, is_text
 from guard.indexing.symbols import EntityRow, SymbolTable
 from guard.indexing.vectors import VectorRow, VectorStore
 from guard.llm.embeddings import Embedder
-from guard.utils import db
+from guard.utils import db, disk
 from guard.utils.locks import file_lock
 
 if TYPE_CHECKING:
@@ -134,6 +134,9 @@ class Indexer:
 		self.now = now_datetime()
 
 	def run(self) -> None:
+		# Before any write: a run that fills the disk stops halfway, and MariaDB stops with it. Raise
+		# before the status changes, so that a completed index stays usable.
+		disk.ensure_space(f"The index of {self.repository} ({self.doc.branch})")
 		with index_lock(self.index) as acquired:
 			if not acquired:
 				raise IndexBusy(self.index)

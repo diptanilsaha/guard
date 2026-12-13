@@ -65,6 +65,8 @@
   "pull_request_daily_tokens",
   "repository_daily_reviews",
   "auto_enable_new_repositories",
+  "min_free_disk_gb",
+  "index_idle_days",
   "org_col",
   "feature_tips",
   "learn_from_activity",
@@ -445,6 +447,22 @@
    "label": "Auto Enable New Repositories"
   },
   {
+   "default": "10",
+   "description": "Gigabytes of disk that Guard keeps free. Below it, Guard does not start indexes, and it notifies admins. The database is often on the same disk: when it fills up, MariaDB and the webhooks stop too. 0 turns the check off.",
+   "fieldname": "min_free_disk_gb",
+   "fieldtype": "Int",
+   "label": "Min Free Disk (GB)",
+   "non_negative": 1
+  },
+  {
+   "default": "0",
+   "description": "Days without pull request activity and without pushes to the default branch after which Guard deletes the index and the git mirror of a repository. The next pull request or push indexes it again. Cross-repository checks do not see the repository until then. 0 keeps every index.",
+   "fieldname": "index_idle_days",
+   "fieldtype": "Int",
+   "label": "Release Idle Indexes After (Days)",
+   "non_negative": 1
+  },
+  {
    "fieldname": "org_col",
    "fieldtype": "Column Break"
   },
@@ -523,7 +541,7 @@
  "index_web_pages_for_search": 0,
  "issingle": 1,
  "links": [],
- "modified": "2026-10-30 14:27:09.794432",
+ "modified": "2026-12-13 10:00:00.000000",
  "modified_by": "Administrator",
  "module": "Guard",
  "name": "Guard Settings",

@@ -115,7 +115,8 @@ DocTypes for settings, providers, custom context and integrations track changes.
 
 | Data | Kept |
 | - | - |
-| Webhook Delivery | 30 days |
+| Webhook Delivery | 30 days. The payload of a processed or ignored delivery: 1 day |
 | Code Review, findings, feedback | Until deleted |
 | Chat Session | 180 days |
-| Git mirrors | Until the repository is removed |
+| Git mirrors, indexes and their vectors | Until the repository is deleted or purged, or is idle for `index_idle_days` ([04-codebase-graph.md](04-codebase-graph.md)) |
+| Unreachable git objects | 1 day after the weekly prune |

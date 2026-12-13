@@ -385,7 +385,7 @@ class TestBranchIndexJobs(IntegrationTestCase):
 	def test_an_error_in_the_delete_leaves_the_index_failed(self):
 		_, branch = self.index_both()
 		with (
-			patch.object(branches, "_delete_rows", side_effect=RuntimeError("database gone")),
+			patch.object(branches, "delete_rows", side_effect=RuntimeError("database gone")),
 			self.assertRaises(RuntimeError),
 		):
 			branches.drop_index(branch)

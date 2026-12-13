@@ -30,6 +30,9 @@ flowchart TD
 - Guard keeps one bare mirror for each repository at `private/guard/git/<repository>.git`.
 - Guard passes credentials with `http.extraHeader` for each command. It never writes a token to disk.
 - A pull request head is fetched into `refs/guard/pr/<number>`. Forks work through the provider pull ref (`pull/<n>/head`, `merge-requests/<n>/head`) or through the head clone URL.
+- Daily (`git/maintenance.run`): delete the `refs/guard/pr/*` of pull requests that are not open, then a geometric repack on one thread. That repack keeps every object.
+- Fetches pass `--refmap=`: without it, a fetch of `origin` with a refspec also writes `refs/remotes/origin/<branch>`, and nothing deleted those refs.
+- Weekly (`git/maintenance.run_weekly`, one job for each mirror): also delete the branch refs that no index and no open pull request uses (a fetch with `--prune` prunes only the branches that its refspec names) and all `refs/remotes/`, expire the reflogs, and run `git gc --cruft --prune=1.day.ago` on one thread. The gc does not hold the lock of the mirror, so fetches of reviews do not wait for it. This deletes the objects of closed pull requests, deleted branches and force pushes. It needs free space of about the size of the mirror, and does not start without it.
 
 ### 2. File selection
 
@@ -124,6 +127,18 @@ For every language, Guard reads route definitions, routers with a path prefix an
 - Guard embeds chunks in batches of 64 through the gateway embedding model.
 - With no embedding model, Guard uses a hash embedding: tokens and token pairs hashed into the configured dimension. It is lexical, but it keeps the same code path.
 - Vectors go into `guard_vector`. On MariaDB 11.7 or later the column is `VECTOR(n)` with a cosine HNSW index. On other databases the column is a blob and Guard ranks with numpy.
+
+### 10b. Storage control
+
+The rows, the vectors and the mirror of a large repository take gigabytes. On 10 Dec 2026 a full disk stopped MariaDB and the pull request webhooks of the production site for days. So:
+
+- **Disk guard.** An index run does not start when less than `min_free_disk_gb` (Guard Settings, default 10) is free on the disk of `private/guard`. The status of the index does not change, so a completed index stays usable. A review goes on without a new index. The weekly prune and the rebuilds check for the space that they need too. 0 turns the check off.
+- **Purge.** `indexing/purge.purge_repository` deletes the indexes, the leftover chunk vectors and the mirror of a repository, and clears `default_index`. It first takes the lock of each index, and does nothing when a run holds one or a review of the repository is queued or running. Each index is set to `failed` with no sha before its rows go, as in a drop. The Code Repository, its reviews, findings, and finding and context vectors stay. Guard Admins start it with **Delete index and mirror** on the repository (`guard.api.ui.purge_index`). The next pull request or push indexes the repository again. A delete of a Code Repository purges it in a job, with its finding and context vectors. A delete of a Repository Index in Desk deletes its rows in a job. The lock file of the mirror stays, so a fetch that waited for it makes the mirror again.
+- **Idle repositories.** With `index_idle_days` set (default 0: off), a daily job queues a purge of each repository older than that with no pull request change, no review, no completed index run (each push to the default branch runs one) and no running index in that time. Cross-repository checks do not see such a repository until it is indexed again.
+- **Orphans.** A daily job (`purge.sweep_orphans`) deletes the mirrors of repositories that are gone (only mirrors older than a day, checked just before the delete), releases the indexes of repositories that are gone, and deletes graph rows of indexes that are gone, chunk vectors of chunks that are gone, finding and context vectors of documents that are gone, and sandbox folders older than a day.
+- **Vector rebuild.** MariaDB keeps deleted nodes in the HNSW index, so it grows while the rows stay the same: 20 GB of index for 5.5 GB of rows on 12 Dec 2026. Weekly, when the index is more than twice the size of the rows, `VectorStore.compact` copies the rows into a new table in batches, swaps the two tables in one rename, copies the rows written during the copy, and drops the old table. The rename waits at most 10 seconds for the table lock in each of 6 attempts, so it does not block reviews. A run that died after the rename leaves the old table, and the next run merges it first. A vector deleted during the copy comes back until the orphan sweep, and one changed during the copy keeps its old value.
+- **Table rebuild.** A DELETE does not make the file of an InnoDB table smaller: the free disk does not grow after a purge or a retention job. Weekly, `purge.reclaim_tables` rebuilds Webhook Delivery, Code Edge, Code Entity and Code Chunk online (`ALTER TABLE ... FORCE, ALGORITHM=INPLACE, LOCK=NONE`) when at least 1 GB and a quarter of the file is free space. It needs free disk of about the size of the table. A table that MariaDB cannot rebuild online is left, with a warning in the log.
+- Each of these runs as its own job on the `long` queue with an explicit timeout: the weekly prune is one job for each mirror.
 
 ### 11. Branch indexes
 

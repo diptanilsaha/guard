@@ -1,6 +1,7 @@
 """Learn from human review comments that raise what Guard missed. See docs/spec/08-learning.md."""
 
 from guard.git.repository import store_for
+from guard.git.store import GitError
 from guard.learning import feedback, memory_writer
 from guard.llm.client import LLMClient
 from guard.providers.base import ProviderComment
@@ -73,7 +74,13 @@ def prompt_data(pull_request: str, comment: ProviderComment) -> str:
 
 def code_around(pull_request: str, path: str, line: int) -> str:
 	pr = db.values("Pull Request", pull_request, ("repository", "head_sha")) or {}
-	text = store_for(str(pr.get("repository"))).show(str(pr.get("head_sha")), path) or ""
+	store, sha = store_for(str(pr.get("repository"))), str(pr.get("head_sha"))
+	try:
+		# The weekly prune deletes the head of a closed pull request that nothing else reaches.
+		store.fetch_sha(sha)
+	except GitError:
+		pass  # Without it, the prompt has no code.
+	text = store.show(sha, path) or ""
 	lines = text.splitlines()
 	start = max(line - RADIUS, 1)
 	return "\n".join(f"{n}: {lines[n - 1]}" for n in range(start, min(line + RADIUS, len(lines)) + 1))

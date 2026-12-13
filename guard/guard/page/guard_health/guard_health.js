@@ -285,6 +285,21 @@ frappe.pages["guard-health"].on_page_load = function (wrapper) {
 			alerts.push(
 				__("{0} of {1} reviews failed in the last hour.", [rate.failed, rate.ended])
 			);
+		const storage = data.storage;
+		if (storage.low)
+			alerts.push(
+				__(
+					"Only {0} GB of disk is free. Guard keeps {1} GB free and does not start indexes now.",
+					[storage.free_gb, storage.min_free_gb]
+				)
+			);
+		if (data.intake.stalled)
+			alerts.push(
+				__(
+					"Webhook events from GitHub stopped: {0} pushes and {1} pull request or comment events in the last {2} hours, fewer than the day before. Check the free disk and the proxy, then redeliver the events in the GitHub App.",
+					[data.intake.push, data.intake.pull_request, data.intake.hours]
+				)
+			);
 		const waiting = data.metrics.in_flight.waiting_for_slot;
 		if (waiting)
 			alerts.push(
@@ -337,6 +352,22 @@ frappe.pages["guard-health"].on_page_load = function (wrapper) {
 						["outage_since", __("Outage since")],
 					],
 					providers
+				) +
+				table(
+					__(
+						"Storage: {0} GB free ({1}% used), database {2} GB, git mirrors about {3} GB",
+						[
+							storage.free_gb,
+							storage.used_percent,
+							storage.database_gb,
+							storage.mirrors_gb,
+						]
+					),
+					[
+						["table", __("Largest tables")],
+						["gb", __("GB")],
+					],
+					storage.tables
 				) +
 				table(
 					__("Indexes that need attention"),
