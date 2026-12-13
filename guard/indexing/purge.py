@@ -22,7 +22,7 @@ from frappe.utils import add_days, now_datetime
 from guard import settings
 from guard.git.store import GitStore
 from guard.indexing.branches import delete_rows
-from guard.indexing.indexer import RUNNING, index_lock
+from guard.indexing.indexer import DELETING, RUNNING, index_lock
 from guard.indexing.vectors import TABLE as VECTOR_TABLE
 from guard.utils import db, disk
 from guard.utils.locks import file_lock
@@ -147,7 +147,7 @@ def _release_locked(index: str) -> None:
 			{
 				"status": "failed",
 				"sha": None,
-				"error": "Guard is deleting this index.",
+				"error": DELETING,
 				"completed_at": now_datetime(),
 			},
 		)
@@ -194,7 +194,9 @@ def remove_mirror(repository: str) -> bool:
 def idle_repositories(days: int) -> list[str]:
 	"""Indexed repositories older than `days` whose default index, pull requests and reviews did
 	not change in that time, and that no index run writes now. Each push to the default branch runs
-	the index again, so `completed_at` is the time of the last push that Guard saw."""
+	the index again, so `completed_at` is the time of the last push that Guard saw. Not so for a
+	failed index: `catch_up` runs it again each day, so its `completed_at` is never old. A failed index
+	has nothing that a review can use, so only the pull requests and reviews count."""
 	since = add_days(now_datetime(), -days)
 	rows = db.rows(
 		"""SELECT r.name FROM `tabCode Repository` r
@@ -202,7 +204,7 @@ def idle_repositories(days: int) -> list[str]:
 		WHERE r.creation < %(since)s
 			AND (IFNULL(r.default_index, '') != '' OR EXISTS
 				(SELECT 1 FROM `tabRepository Index` x WHERE x.repository = r.name))
-			AND IFNULL(i.completed_at, r.creation) < %(since)s
+			AND IFNULL(IF(i.status = 'failed', NULL, i.completed_at), r.creation) < %(since)s
 			AND NOT EXISTS (SELECT 1 FROM `tabRepository Index` x
 				WHERE x.repository = r.name AND x.status IN %(running)s)
 			AND NOT EXISTS (SELECT 1 FROM `tabPull Request` p WHERE p.repository = r.name AND p.modified >= %(since)s)

@@ -28,6 +28,9 @@ if TYPE_CHECKING:
 
 BATCH = 300
 FAILED_FOR = 3600  # seconds a review skips an index that failed
+# The errors of an index that a drop or a purge deletes. `catch_up` does not run such an index again.
+DROPPING = "Guard is dropping this index."
+DELETING = "Guard is deleting this index."
 # A run sets these. When a new run finds one, the run before it died.
 RUNNING = ("cloning", "processing")
 # Only a run that died in this one can have left the rows half done.

@@ -21,7 +21,7 @@ from guard.config.globs import match_filter
 from guard.config.resolver import GUARD_DIR, SINGLE_FILE, ConfigResolver
 from guard.git.repository import default_branch, default_head, fetch_default, store_for
 from guard.git.store import GitError, GitStore
-from guard.indexing.indexer import RUNNING, index_lock, recent_failure
+from guard.indexing.indexer import DROPPING, RUNNING, index_lock, recent_failure
 from guard.indexing.vectors import VectorStore
 from guard.utils import db
 from guard.utils.redact import redact
@@ -297,7 +297,7 @@ def drop_index(index: str) -> bool:
 			{
 				"status": "failed",
 				"sha": None,
-				"error": "Guard is dropping this index.",
+				"error": DROPPING,
 				"completed_at": now_datetime(),
 			},
 		)

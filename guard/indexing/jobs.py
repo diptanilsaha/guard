@@ -1,14 +1,28 @@
 """Background jobs for indexing."""
 
+from typing import Any, cast
+
 import frappe
+from frappe.utils import now_datetime, time_diff_in_seconds
 
 from guard.git.repository import store_for
-from guard.git.store import GitError
-from guard.indexing.indexer import RUNNING, IndexBusy, Indexer, IndexFailed, recent_failure
+from guard.indexing.indexer import (
+	DELETING,
+	DROPPING,
+	FAILED_FOR,
+	RUNNING,
+	IndexBusy,
+	Indexer,
+	IndexFailed,
+	recent_failure,
+)
 from guard.indexing.vectors import VectorRow, VectorStore
 from guard.llm.embeddings import Embedder
-from guard.utils import db, disk
+from guard.utils import cache, db, disk
 from guard.utils.disk import DiskLow
+
+RETRY_MAX = 24 * 3600  # seconds: the longest wait before catch-up runs a failed index again
+RETRY_KEY = "guard:index-retries:{}"  # how many times catch-up ran a failed index again
 
 # Seconds for a rebuild of the vector table: 400,000 rows of 1,024 dimensions with an HNSW index.
 COMPACT_TIMEOUT = 6 * 3600
@@ -59,8 +73,7 @@ def run_index(index: str, full: bool = False) -> None:
 	if disk.low():
 		# Guard Health and `check_storage` tell the admins. The next push or catch-up queues it again.
 		frappe.logger("guard").warning(f"{repository}: did not index {index}, the disk is almost full")
-		if db.value("Code Repository", repository, "index_status") == "Queued":
-			frappe.db.set_value("Code Repository", repository, "index_status", "Failed")
+		_undo_submit(index, repository)
 		return
 	if db.value("Code Repository", repository, "default_branch") == db.value(
 		"Repository Index", index, "branch"
@@ -95,24 +108,79 @@ def catch_up() -> None:
 	branches.catch_up()
 
 
+def _undo_submit(index: str, repository: str) -> None:
+	"""Put back the status that `enqueue_index` replaced with `submitted`. A completed index has a
+	sha and no error: reviews use it again. Else the index failed, and `catch_up` tries again later.
+	Without this, the index stays `submitted`, and nothing runs or uses it again."""
+	row = db.values("Repository Index", index, ("sha", "error", "branch")) or {}
+	restored = "completed" if row.get("sha") and not row.get("error") else "failed"
+	values: dict[str, Any] = {"status": restored}
+	if restored == "failed":
+		values |= {"error": row.get("error") or "The disk is almost full.", "completed_at": now_datetime()}
+	# One statement with the status in its filter: a run that started meanwhile keeps its status.
+	frappe.db.set_value("Repository Index", {"name": index, "status": "submitted"}, cast(Any, values))
+	if row.get("branch") != db.value("Code Repository", repository, "default_branch"):
+		return
+	if db.value("Code Repository", repository, "index_status") == "Queued":
+		status = "Indexed" if restored == "completed" else "Failed"
+		frappe.db.set_value("Code Repository", repository, "index_status", status)
+
+
 def _catch_up_default() -> None:
+	"""Queue a run of each default index that is behind its branch, and of each that failed.
+
+	Nothing else runs a failed index again before the next push: on 12 Dec the indexes of 33
+	repositories failed on a full disk and stayed failed for days. A failed index waits `FAILED_FOR`
+	after its last run, and twice as long after each retry, up to `RETRY_MAX`: a run that fails each
+	time is a full index. It does not wait on an index that a drop or a purge is deleting.
+	"""
 	rows = db.dict_rows(
-		"""SELECT r.name, r.default_branch, i.sha FROM `tabCode Repository` r
-		JOIN `tabRepository Index` i ON i.name = r.default_index
-		WHERE i.status = 'completed' AND i.branch = r.default_branch AND IFNULL(i.sha, '') != ''"""
+		"""SELECT r.name, r.default_branch, r.default_index, i.name AS idx, i.sha, i.status,
+			i.completed_at FROM `tabCode Repository` r
+		JOIN `tabRepository Index` i ON i.repository = r.name AND i.branch = r.default_branch
+		WHERE (i.status = 'completed' AND i.name = r.default_index AND IFNULL(i.sha, '') != '')
+			OR (i.status = 'failed' AND IFNULL(i.error, '') NOT IN %s)""",
+		((DROPPING, DELETING),),
 	)
+	# On a full disk a fetch makes it worse, and the run stops at once.
+	retry = not disk.low()
 	for row in rows:
-		repository, branch = str(row["name"]), str(row["default_branch"])
+		repository, branch, index = str(row["name"]), str(row["default_branch"]), str(row["idx"])
+		failed = row["status"] == "failed"
+		if failed and not (retry and _retry_due(index, row["completed_at"])):
+			continue
 		try:
+			if not frappe.db.exists("Repository Index", index):
+				continue  # A purge deleted it since the read above.
 			store = store_for(repository)
 			store.fetch_branches(branch)
 			head = store.rev_parse(f"refs/heads/{branch}")
-		except GitError as error:
-			frappe.log_error(str(error), f"Guard index catch-up: {repository}")
+		except Exception as error:
+			# Also a provider error, for example a lost token: the other repositories go on.
+			db.rollback()
+			if failed:
+				# The index shows the error already. An Error Log each time adds nothing.
+				frappe.logger("guard").warning(f"{repository}: catch-up could not fetch {branch}: {error}")
+			else:
+				frappe.log_error(str(error), f"Guard index catch-up: {repository}")
 			continue
-		if head != row["sha"]:
+		if failed:
+			cache.set(RETRY_KEY.format(index), _retries(index) + 1, ttl=2 * RETRY_MAX)
+			enqueue_index(repository)
+		elif head != row["sha"]:
 			enqueue_index(repository)
 		db.commit()
+
+
+def _retry_due(index: str, completed_at: Any) -> bool:
+	if not completed_at:
+		return True
+	wait = min(FAILED_FOR * 2 ** _retries(index), RETRY_MAX)
+	return time_diff_in_seconds(now_datetime(), completed_at) >= wait
+
+
+def _retries(index: str) -> int:
+	return int(cache.get(RETRY_KEY.format(index)) or 0)
 
 
 def ensure_fresh(

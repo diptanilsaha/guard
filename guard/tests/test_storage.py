@@ -8,18 +8,18 @@ from unittest.mock import patch
 
 import frappe
 from frappe.tests import IntegrationTestCase
-from frappe.utils import add_days, now_datetime
+from frappe.utils import add_days, add_to_date, now_datetime
 
 from guard.api import health
 from guard.git import maintenance
 from guard.git.repository import store_for
 from guard.git.store import GitStore
 from guard.indexing import jobs, purge
-from guard.indexing.indexer import Indexer, IndexFailed
+from guard.indexing.indexer import DELETING, Indexer, IndexFailed
 from guard.indexing.jobs import index_for
 from guard.indexing.vectors import TABLE, VectorRow, VectorStore
 from guard.tests.utils import TempRepo, make_repository
-from guard.utils import db, disk
+from guard.utils import cache, db, disk
 from guard.webhooks import endpoint
 
 GB = 1024**3
@@ -70,6 +70,8 @@ class TestDiskGuard(IntegrationTestCase):
 		with full_disk():
 			index = jobs.enqueue_index(repository)
 		self.assertEqual(db.value("Code Repository", repository, "index_status"), "Failed")
+		# Failed, not left `submitted`: `catch_up` runs it again after an hour.
+		self.assertEqual(db.value("Repository Index", index, "status"), "failed")
 		self.assertEqual(rows_of(index), 0)
 		# Nothing was fetched: the mirror was not even made.
 		self.assertFalse((GitStore(repository, "").path / "HEAD").exists())
@@ -83,6 +85,18 @@ class TestDiskGuard(IntegrationTestCase):
 		with full_disk(), self.assertRaises(IndexFailed):
 			jobs.ensure_fresh(repository, sha=head)
 		self.assertEqual(db.value("Repository Index", index, "status"), "completed")
+
+	def test_a_queued_run_on_a_full_disk_keeps_a_completed_index(self):
+		repo = TempRepo(FILES)
+		self.addCleanup(repo.cleanup)
+		repository = make_repository(repo, full_name=f"acme/{frappe.generate_hash(length=6)}")
+		index = jobs.ensure_fresh(repository)
+		repo.commit({"b.py": "y = 2\n"}, "push")
+		with full_disk():
+			jobs.enqueue_index(repository)
+		self.assertEqual(db.value("Repository Index", index, "status"), "completed")
+		self.assertEqual(db.value("Code Repository", repository, "index_status"), "Indexed")
+		self.assertTrue(rows_of(index))
 
 	def test_zero_turns_the_check_off(self):
 		with full_disk(0), patch("guard.settings.min_free_disk_gb", return_value=0):
@@ -185,6 +199,14 @@ class TestIdle(IndexedCase):
 		self.age(100)
 		frappe.db.set_value("Repository Index", self.index, "completed_at", now_datetime())
 		self.assertNotIn(self.repository, purge.idle_repositories(90))
+
+	def test_a_failed_index_does_not_keep_it(self):
+		# Catch-up runs a failed index again each day, so its end time is always recent.
+		self.age(100)
+		db.set_values(
+			"Repository Index", self.index, {"status": "failed", "error": "x", "completed_at": now_datetime()}
+		)
+		self.assertIn(self.repository, purge.idle_repositories(90))
 
 	def test_a_recent_pull_request_keeps_it(self):
 		self.age(100)
@@ -443,3 +465,79 @@ class TestReclaim(IntegrationTestCase):
 	def test_a_table_with_little_free_space_is_left(self):
 		self.assertEqual(self.reclaim(40 * GB, 2 * GB), [])
 		self.assertEqual(self.reclaim(GB, GB // 2), [])
+
+
+class TestCatchUpFailed(IndexedCase):
+	def setUp(self):
+		super().setUp()
+		self.addCleanup(cache.delete, jobs.RETRY_KEY.format(self.index))
+
+	def mark_failed(self, minutes_ago: int, index: str = "", error: str = "[Errno 28] No space left"):
+		db.set_values(
+			"Repository Index",
+			index or self.index,
+			{
+				"status": "failed",
+				"error": error,
+				"completed_at": add_to_date(now_datetime(), minutes=-minutes_ago),
+			},
+		)
+
+	def catch_up(self) -> list[str]:
+		"""The repositories that catch-up queues."""
+		with patch("guard.indexing.branches.catch_up"), patch("guard.indexing.jobs.enqueue_index") as enqueue:
+			jobs.catch_up()
+		return [c.args[0] for c in enqueue.call_args_list]
+
+	def test_a_failed_index_runs_again_after_an_hour(self):
+		self.mark_failed(minutes_ago=90)
+		with patch("guard.indexing.branches.catch_up"):
+			jobs.catch_up()
+		self.assertEqual(db.value("Repository Index", self.index, "status"), "completed")
+		self.assertFalse(db.value("Repository Index", self.index, "error"))
+
+	def test_a_recent_failure_waits(self):
+		self.mark_failed(minutes_ago=10)
+		self.assertEqual(self.catch_up(), [])
+
+	def test_each_retry_waits_twice_as_long(self):
+		self.mark_failed(minutes_ago=90)
+		self.assertEqual(self.catch_up(), [self.repository])
+		self.assertEqual(self.catch_up(), [], "the next retry waits 2 hours")
+		self.mark_failed(minutes_ago=150)
+		self.assertEqual(self.catch_up(), [self.repository])
+		self.mark_failed(minutes_ago=24 * 60)
+		cache.set(jobs.RETRY_KEY.format(self.index), 20, ttl=60)
+		self.assertEqual(self.catch_up(), [self.repository], "at most a day")
+
+	def test_a_first_index_that_failed_runs_again(self):
+		repo = TempRepo(FILES)
+		self.addCleanup(repo.cleanup)
+		repository = make_repository(repo, full_name=f"acme/{frappe.generate_hash(length=6)}")
+		index = index_for(repository)
+		self.addCleanup(cache.delete, jobs.RETRY_KEY.format(index))
+		self.mark_failed(minutes_ago=90, index=index)
+		self.assertFalse(db.value("Code Repository", repository, "default_index"))
+		self.assertIn(repository, self.catch_up())
+
+	def test_an_index_that_a_purge_deletes_does_not_run(self):
+		self.mark_failed(minutes_ago=90, error=DELETING)
+		self.assertEqual(self.catch_up(), [])
+
+	def test_a_full_disk_runs_no_failed_index(self):
+		self.mark_failed(minutes_ago=90)
+		with full_disk(), patch("guard.indexing.jobs.store_for", wraps=store_for) as store:
+			self.assertNotIn(self.repository, self.catch_up())
+		# Not fetched: on a full disk a fetch makes it worse. Completed indexes go on as before.
+		self.assertNotIn(self.repository, [c.args[0] for c in store.call_args_list])
+
+	def test_a_failed_fetch_of_a_failed_index_adds_no_error_log(self):
+		self.mark_failed(minutes_ago=90)
+		# Not a GitError: a lost token raises a provider error, and the other repositories go on.
+		with (
+			patch.object(GitStore, "fetch_branches", side_effect=RuntimeError("no token")),
+			patch.object(frappe, "log_error") as log_error,
+		):
+			self.assertEqual(self.catch_up(), [])
+		log_error.assert_not_called()
+		self.assertEqual(db.value("Repository Index", self.index, "status"), "failed")
