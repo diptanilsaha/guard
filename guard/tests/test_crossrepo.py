@@ -4,6 +4,7 @@ from unittest.mock import patch
 import frappe
 from frappe.tests import IntegrationTestCase, UnitTestCase
 
+from guard.git.diff import parse_diff
 from guard.indexing import languages
 from guard.indexing.jobs import ensure_fresh
 from guard.llm.client import use_responder
@@ -221,6 +222,44 @@ class TestCrossRepository(IntegrationTestCase):
 		for text, expected in (("/api/v2/method/login/otp", 0), ("/api/v2/auth/login/start", 1)):
 			[call] = routes.client_calls([f'requests.post("{text}")'], set())
 			self.assertEqual(len(crossrepo._missing_route("a.py", call, [other], [])), expected, text)
+
+	def test_own_packages_without_an_index(self):
+		# guard#35: erpnext and erpnext-14 both have the `erpnext` package. While the index of erpnext
+		# was not ready, a name in a new module of erpnext was checked against erpnext-14.
+		root = self.provider_repo.path
+		fork_repo = TempRepo({str(f.relative_to(root)): f.read_text() for f in root.rglob("*.py")})
+		self.addCleanup(fork_repo.cleanup)
+		fork = make_repository(fork_repo, full_name=f"acme/central-14-{frappe.generate_hash(length=4)}")
+		team = frappe.db.get_value("Code Repository", self.provider, "team")
+		frappe.db.set_value("Code Repository", fork, "team", team)
+		ensure_fresh(fork)
+		files = parse_diff(
+			"diff --git a/central/api/defaults.py b/central/api/defaults.py\nnew file mode 100644\n"
+			"--- /dev/null\n+++ b/central/api/defaults.py\n@@ -0,0 +1,2 @@\n"
+			'+STOCK = "Stock Adjustment"\n+from central.api.defaults import STOCK  # noqa\n'
+		)
+		head = {
+			"central/api/defaults.py": 'STOCK = "Stock Adjustment"\nfrom central.api.defaults import STOCK\n'
+		}
+		others = crossrepo.linked(self.provider, "Test Provider", [])
+		self.assertIn(fork, [o.repository for o in others])
+
+		def read(path: str) -> str | None:
+			target = root / path
+			return head.get(path) or (target.read_text() if target.is_file() else None)
+
+		for own_index in (None, str(frappe.db.get_value("Code Repository", self.provider, "default_index"))):
+			found = crossrepo.missing_targets(files, read, others, own_index)
+			self.assertFalse([f.title for f in found if "does not exist" in f.title], own_index)
+		# Only a script outside the package changes: the head has `central/__init__.py`.
+		script = parse_diff(
+			"diff --git a/scripts/seed.py b/scripts/seed.py\nnew file mode 100644\n"
+			"--- /dev/null\n+++ b/scripts/seed.py\n@@ -0,0 +1 @@\n+from central.api.defaults import STOCK\n"
+		)
+		head["scripts/seed.py"] = "from central.api.defaults import STOCK\n"
+		self.assertFalse(crossrepo.missing_targets(script, read, others, None))
+		# A repository without the package still gets the finding.
+		self.assertTrue(crossrepo.missing_targets(script, head.get, others, None))
 
 	def bodies(self, adapter: FakeAdapter, text: str) -> list[str]:
 		posted = [c.body for review in adapter.named("create_review") for c in review]

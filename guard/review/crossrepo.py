@@ -408,7 +408,7 @@ def missing_targets(
 	"""New calls to method paths or routes of other repositories that do not exist there."""
 	if not others:
 		return []
-	own_packages = OtherRepository("", "", own_index).packages if own_index else set()
+	own = _own_packages(files, head, own_index)
 	sources = {
 		diff.path: str(head(diff.path) or "").splitlines()
 		for diff in files
@@ -424,7 +424,7 @@ def missing_targets(
 		if languages.detect(diff.path) in CALLER_LANGUAGES:
 			for number in sorted(added):
 				if 0 < number <= len(lines):
-					findings += _missing_methods(diff.path, number, lines[number - 1], others, own_packages)
+					findings += _missing_methods(diff.path, number, lines[number - 1], others, own)
 		if NO_ROUTE_CHECK.search(diff.path):
 			continue
 		# A line that defines a route is not a call to one.
@@ -433,6 +433,30 @@ def missing_targets(
 			if call.covers(added):
 				findings += _missing_route(diff.path, call, others, own_routes)
 	return findings
+
+
+def _own_packages(files: list[FileDiff], head: HeadReader, own_index: str | None) -> Callable[[str], bool]:
+	"""Whether a top-level Python package is of the repository under review.
+
+	The index knows its packages, but a review can run without it, for example while a push
+	re-indexes the repository. Then a name in its own package matched another repository with
+	the same package: `frappe/erpnext-14` for `frappe/erpnext` (guard#35). So also count the
+	packages of the changed files, and those that the head has.
+	"""
+	known = OtherRepository("", "", own_index).packages if own_index else set()
+	known |= {path.split("/", 1)[0] for diff in files if "/" in (path := diff.path) and path.endswith(".py")}
+	checked: dict[str, bool] = {}
+
+	def own(package: str) -> bool:
+		if package in known:
+			return True
+		if package not in checked:
+			checked[package] = any(
+				head(path) is not None for path in (f"{package}/__init__.py", f"{package}.py")
+			)
+		return checked[package]
+
+	return own
 
 
 def _own_routes(own_index: str | None, sources: dict[str, list[str]]) -> list[tuple[str, str, str, int]]:
@@ -460,15 +484,14 @@ def _dotted_names(path: str, line: str) -> list[str]:
 
 
 def _missing_methods(
-	path: str, number: int, line: str, others: list[OtherRepository], own_packages: set[str]
+	path: str, number: int, line: str, others: list[OtherRepository], own: Callable[[str], bool]
 ) -> list[Finding]:
 	findings = []
 	for name in _dotted_names(path, line):
 		package = name.split(".", 1)[0]
-		if package in own_packages:
-			continue
 		owner = next((o for o in others if package in o.packages), None)
-		if owner is None or owner.defines(name) or _is_module(owner, name):
+		# `own` can read files at the head: ask it only for a package that another repository has.
+		if owner is None or own(package) or owner.defines(name) or _is_module(owner, name):
 			continue
 		# `admin.invites.get` is no Python path of a repository that has an `admin` package but no
 		# `admin.invites`: the string names something else.
