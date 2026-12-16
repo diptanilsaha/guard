@@ -12,6 +12,10 @@ use_json_request_body = True
 export_python_type_annotations = True
 require_type_annotated_api_methods = True
 
+# Guard has no portal: every Guard role has desk access. Website Users get none of its methods,
+# also not the replacements of Frappe's desk methods in `override_whitelisted_methods`.
+enforce_website_user_check = True
+
 # Agent tokens work only on the MCP server.
 auth_hooks = ["guard.mcp.tokens.only_mcp"]
 
